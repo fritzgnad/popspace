@@ -9,7 +9,8 @@
 #      KEEP_BACKUPS   how many to keep (default 7)
 #      CACHE_KEEP     build cache kept for the next build (default 4GB,
 #                     the dependency layer is ~2GB)
-#      MIN_FREE_GB    free disk needed before building (default 7)
+#      MIN_FREE_GB    free disk needed before building (default 9, a build
+#                     from an empty cache peaks at ~8GB)
 #      STOP_BELOW_GB  abort the build if free disk drops below (default 2),
 #                     so a big build can never fill the disk under the
 #                     other services
@@ -20,7 +21,7 @@ cd "$(dirname "$0")/.."
 BACKUP_DIR=${BACKUP_DIR:-../popspace-backups}
 KEEP_BACKUPS=${KEEP_BACKUPS:-7}
 CACHE_KEEP=${CACHE_KEEP:-4GB}
-MIN_FREE_GB=${MIN_FREE_GB:-7}
+MIN_FREE_GB=${MIN_FREE_GB:-9}
 STOP_BELOW_GB=${STOP_BELOW_GB:-2}
 ts=$(date +%Y%m%d-%H%M%S)
 docker_dir=$(docker info -f '{{.DockerRootDir}}')
@@ -31,7 +32,17 @@ free_gb() { df -P -BG "$docker_dir" | awk 'NR==2 { sub("G", "", $4); print $4 }'
 step "Backing up /data"
 mkdir -p "$BACKUP_DIR"
 if docker compose ps --status running --services | grep -qx popspace; then
-  docker compose exec -T popspace tar czf - -C /data . < /dev/null > "$BACKUP_DIR/popspace-data-$ts.tgz"
+  # copy the SQLite databases with SQLite's online backup (consistent while
+  # the app writes to them), tar them with the uploaded files
+  docker compose exec -T popspace sh -c '
+    rm -rf /tmp/dbbak && mkdir /tmp/dbbak &&
+    node -e "const D = require(\"better-sqlite3\");
+      Promise.all([\"db\", \"unicorn\"].map((n) =>
+        new D(\"/data/\" + n + \".sqlite\", { readonly: true }).backup(\"/tmp/dbbak/\" + n + \".sqlite\")))
+      .catch((e) => { console.error(e); process.exit(1) })" &&
+    tar czf - -C /data --exclude=./db.sqlite --exclude=./unicorn.sqlite --exclude="./*.sqlite-*" . \
+      -C /tmp/dbbak db.sqlite unicorn.sqlite &&
+    rm -rf /tmp/dbbak' < /dev/null > "$BACKUP_DIR/popspace-data-$ts.tgz"
   ls -lh "$BACKUP_DIR/popspace-data-$ts.tgz"
   # keep only the newest $KEEP_BACKUPS backups
   ls -1t "$BACKUP_DIR"/popspace-data-*.tgz | tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm -f
